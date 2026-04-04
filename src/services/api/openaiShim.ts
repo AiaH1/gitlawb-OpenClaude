@@ -419,9 +419,14 @@ interface OpenAIStreamChunk {
     prompt_tokens?: number
     completion_tokens?: number
     total_tokens?: number
+    completion_tokens_details?: {
+      reasoning_tokens?: number
+    }
     prompt_tokens_details?: {
       cached_tokens?: number
     }
+    native_tokens_prompt?: number
+    native_tokens_completion?: number
   }
 }
 
@@ -434,9 +439,18 @@ function convertChunkUsage(
 ): Partial<AnthropicUsage> | undefined {
   if (!usage) return undefined
 
+  // Prefer native token counts when available (accurate for non-OpenAI models
+  // like Gemini, Qwen, etc.). Fall back to GPT-tokenizer counts for
+  // providers that don't emit native token fields.
+  const inputTokens =
+    usage.native_tokens_prompt ?? usage.prompt_tokens ?? 0
+  const outputTokens =
+    (usage.native_tokens_completion ?? usage.completion_tokens ?? 0) +
+    (usage.completion_tokens_details?.reasoning_tokens ?? 0)
+
   return {
-    input_tokens: usage.prompt_tokens ?? 0,
-    output_tokens: usage.completion_tokens ?? 0,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
     cache_creation_input_tokens: 0,
     cache_read_input_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0,
   }
@@ -1201,9 +1215,14 @@ class OpenAIShimMessages {
       usage?: {
         prompt_tokens?: number
         completion_tokens?: number
+        completion_tokens_details?: {
+          reasoning_tokens?: number
+        }
         prompt_tokens_details?: {
           cached_tokens?: number
         }
+        native_tokens_prompt?: number
+        native_tokens_completion?: number
       }
     },
     model: string,
@@ -1273,10 +1292,18 @@ class OpenAIShimMessages {
       stop_reason: stopReason,
       stop_sequence: null,
       usage: {
-        input_tokens: data.usage?.prompt_tokens ?? 0,
-        output_tokens: data.usage?.completion_tokens ?? 0,
+        input_tokens:
+          data.usage?.native_tokens_prompt ??
+          data.usage?.prompt_tokens ??
+          0,
+        output_tokens:
+          (data.usage?.native_tokens_completion ??
+            data.usage?.completion_tokens ??
+            0) +
+          (data.usage?.completion_tokens_details?.reasoning_tokens ?? 0),
         cache_creation_input_tokens: 0,
-        cache_read_input_tokens: data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+        cache_read_input_tokens:
+          data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
       },
     }
   }
