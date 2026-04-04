@@ -717,6 +717,130 @@ class OpenAIShimStream {
   }
 }
 
+/**
+ * OpenRouter returns token usage asynchronously via its generation stats API.
+ * When streaming, the SSE response body has no usage — tokens are 0.
+ * This function fetches the stats after streaming if the response has a
+ * generation ID header (OpenRouter-specific).
+ *
+ * OpenRouter headers: x-generation-id (generation UUID)
+ * API endpoint: GET /api/v1/generation?id=<generation_id>
+ */
+async function fetchOpenRouterGenerationStats(
+  response: Response,
+  baseUrl: string,
+  apiKey: string,
+): Promise<Partial<AnthropicUsage> | null> {
+  const generationId = response.headers.get('x-generation-id')
+  if (!generationId) return null
+
+  try {
+    // Resolve the base URL and build the generation endpoint URL
+    const origin = (() => {
+      try {
+        const u = new URL(baseUrl.includes('://') ? baseUrl : `https://${baseUrl}`)
+        return `${u.protocol}//${u.host}`
+      } catch {
+        return 'https://openrouter.ai'
+      }
+    })()
+
+    const url = `${origin}/api/v1/generation?id=${encodeURIComponent(generationId)}`
+    const res = await fetch(url, {
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+    })
+    if (!res.ok) return null
+    const json = await res.json()
+    const d = json?.data
+    if (!d) return null
+
+    const promptTokens = (d.tokens_prompt ?? d.native_tokens_prompt ?? 0) as number
+    const completionTokens = (d.tokens_completion ?? d.native_tokens_completion ?? 0) as number
+    const reasoningTokens = (d.native_tokens_reasoning ?? 0) as number
+    const cachedTokens = (d.native_tokens_cached ?? 0) as number
+
+    return {
+      input_tokens: promptTokens,
+      output_tokens: completionTokens + reasoningTokens,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: cachedTokens,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Wraps a streaming event generator and injects usage data from an
+ * asynchronously-resolved generation stats promise. The stats are fetched
+ * concurrently with streaming — if they arrive before the last event is
+ * yielded, the message_delta event's usage is patched.
+ */
+async function* injectGenerationStats(
+  stream: AsyncGenerator<AnthropicStreamEvent>,
+  statsPromise: Promise<Partial<AnthropicUsage> | null>,
+): AsyncGenerator<AnthropicStreamEvent> {
+  let stats: Partial<AnthropicUsage> | null = null
+  let statsSettled = false
+
+  // Fire-and-forget: race the stats fetch against a timeout so we never
+  // hold up the stream longer than 5 seconds waiting for the stats API.
+  const statsWithTimeout = Promise.race([
+    statsPromise,
+    new Promise<null>(resolve => setTimeout(() => resolve(null), 5000)),
+  ])
+  statsPromise.then(
+    s => {
+      stats = s
+      statsSettled = true
+    },
+    () => {
+      stats = null
+      statsSettled = true
+    },
+  )
+
+  let lastDeltaIndex: number | null = null
+  const events: AnthropicStreamEvent[] = []
+
+  for await (const event of stream) {
+    if (event.type === 'message_delta') {
+      // If stats already arrived, patch inline
+      if (stats) {
+        yield {
+          ...event,
+          usage: { ...event.usage, ...stats },
+        }
+        continue
+      }
+      // Otherwise queue it for deferred patching
+      lastDeltaIndex = events.length
+    }
+    events.push(event)
+  }
+
+  // All events consumed — wait for stats if not yet settled
+  if (!statsSettled) {
+    stats = await statsWithTimeout
+  }
+
+  // Patch the last message_delta if we got stats
+  if (stats && lastDeltaIndex !== null) {
+    const lastDelta = events[lastDeltaIndex]
+    if (lastDelta && lastDelta.type === 'message_delta') {
+      events[lastDeltaIndex] = {
+        ...lastDelta,
+        usage: { ...lastDelta.usage, ...stats },
+      }
+    }
+  }
+
+  yield* events
+}
+
 class OpenAIShimMessages {
   private defaultHeaders: Record<string, string>
   private reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh'
@@ -742,10 +866,25 @@ class OpenAIShimMessages {
       httpResponse = response
 
       if (params.stream) {
-        return new OpenAIShimStream(
+        const baseStream =
           request.transport === 'codex_responses'
             ? codexStreamToAnthropic(response, request.resolvedModel)
-            : openaiStreamToAnthropic(response, request.resolvedModel),
+            : openaiStreamToAnthropic(response, request.resolvedModel)
+
+        // For OpenRouter providers, token counts are missing in streaming
+        // responses. Fetch generation stats asynchronously and inject usage
+        // into the final message_delta event.
+        const genStatsPromise = (async () => {
+          const apiKey = this.providerOverride?.apiKey ?? process.env.OPENAI_API_KEY ?? ''
+          return fetchOpenRouterGenerationStats(
+            response,
+            request.baseUrl,
+            apiKey,
+          )
+        })()
+
+        return new OpenAIShimStream(
+          injectGenerationStats(baseStream, genStatsPromise),
         )
       }
 
