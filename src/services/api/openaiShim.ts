@@ -718,12 +718,11 @@ class OpenAIShimStream {
 }
 
 /**
- * OpenRouter returns token usage asynchronously via its generation stats API.
- * When streaming, the SSE response body has no usage — tokens are 0.
- * This function fetches the stats after streaming if the response has a
- * generation ID header (OpenRouter-specific).
+ * OpenRouter streaming responses may include usage in the final SSE chunk,
+ * but sometimes lack it. When an `x-generation-id` header is present, we
+ * can fetch stats from the generation API as a fallback.
  *
- * OpenRouter headers: x-generation-id (generation UUID)
+ * OpenRouter header: x-generation-id (generation UUID)
  * API endpoint: GET /api/v1/generation?id=<generation_id>
  */
 async function fetchOpenRouterGenerationStats(
@@ -734,16 +733,21 @@ async function fetchOpenRouterGenerationStats(
   const generationId = response.headers.get('x-generation-id')
   if (!generationId) return null
 
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 5000)
+
   try {
-    // Resolve the base URL and build the generation endpoint URL
     const origin = (() => {
       try {
         const u = new URL(baseUrl.includes('://') ? baseUrl : `https://${baseUrl}`)
         return `${u.protocol}//${u.host}`
       } catch {
-        return 'https://openrouter.ai'
+        // If URL is malformed (non-OpenRouter local setup etc), don't leak
+        // the API key to a random host — just bail.
+        return null
       }
     })()
+    if (!origin) return null
 
     const url = `${origin}/api/v1/generation?id=${encodeURIComponent(generationId)}`
     const res = await fetch(url, {
@@ -751,6 +755,7 @@ async function fetchOpenRouterGenerationStats(
         'Authorization': `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
+      signal: controller.signal,
     })
     if (!res.ok) return null
     const json = await res.json()
@@ -770,14 +775,15 @@ async function fetchOpenRouterGenerationStats(
     }
   } catch {
     return null
+  } finally {
+    clearTimeout(timeout)
   }
 }
 
 /**
- * Wraps a streaming event generator and injects usage data from an
- * asynchronously-resolved generation stats promise. The stats are fetched
- * concurrently with streaming — if they arrive before the last event is
- * yielded, the message_delta event's usage is patched.
+ * Wraps a streaming event generator, injecting usage into message_delta events.
+ * Only applies when `x-generation-id` is present (i.e., `statsPromise` will
+ * resolve non-null). Guarantees `message_delta` arrives before `message_stop`.
  */
 async function* injectGenerationStats(
   stream: AsyncGenerator<AnthropicStreamEvent>,
@@ -786,12 +792,13 @@ async function* injectGenerationStats(
   let stats: Partial<AnthropicUsage> | null = null
   let statsSettled = false
 
-  // Fire-and-forget: race the stats fetch against a timeout so we never
-  // hold up the stream longer than 5 seconds waiting for the stats API.
+  // Resolve stats in the background, capped at 5 seconds.
+  // Use .catch to ensure rejection never surfaces.
   const statsWithTimeout = Promise.race([
-    statsPromise,
+    statsPromise.catch(() => null),
     new Promise<null>(resolve => setTimeout(() => resolve(null), 5000)),
   ])
+
   statsPromise.then(
     s => {
       stats = s
@@ -803,42 +810,73 @@ async function* injectGenerationStats(
     },
   )
 
-  let lastDeltaIndex: number | null = null
-  const events: AnthropicStreamEvent[] = []
+  const deferredDeltas: AnthropicStreamEvent[] = []
+  let hasBufferedDelta = false
+
+  const flushDeferredDeltas = async function* () {
+    for (let i = 0; i < deferredDeltas.length; i++) {
+      const delta = deferredDeltas[i]
+      const isLast = i === deferredDeltas.length - 1
+      if (delta.type === 'message_delta' && isLast && stats) {
+        yield {
+          ...delta,
+          usage: { ...delta.usage, ...stats },
+        }
+      } else {
+        yield delta
+      }
+    }
+    deferredDeltas.length = 0
+  }
 
   for await (const event of stream) {
     if (event.type === 'message_delta') {
-      // If stats already arrived, patch inline
+      // If usage already present in the event, pass through unchanged
+      if (event.usage) {
+        // Flush any buffered delta before yielding this one
+        if (hasBufferedDelta) {
+          yield* flushDeferredDeltas()
+        }
+        yield event
+        continue
+      }
+      // If stats already resolved, inject and yield immediately
       if (stats) {
+        // Flush any buffered delta first
+        if (hasBufferedDelta) {
+          yield* flushDeferredDeltas()
+        }
         yield {
           ...event,
           usage: { ...event.usage, ...stats },
         }
         continue
       }
-      // Otherwise queue it for deferred patching
-      lastDeltaIndex = events.length
-    }
-    events.push(event)
-  }
-
-  // All events consumed — wait for stats if not yet settled
-  if (!statsSettled) {
-    stats = await statsWithTimeout
-  }
-
-  // Patch the last message_delta if we got stats
-  if (stats && lastDeltaIndex !== null) {
-    const lastDelta = events[lastDeltaIndex]
-    if (lastDelta && lastDelta.type === 'message_delta') {
-      events[lastDeltaIndex] = {
-        ...lastDelta,
-        usage: { ...lastDelta.usage, ...stats },
+      // Buffer the delta; subsequent events must not overtake it
+      deferredDeltas.push(event)
+      hasBufferedDelta = true
+    } else if (hasBufferedDelta) {
+      // If a delta is buffered, resolve stats now and flush before
+      // continuing — ensures message_delta arrives before message_stop
+      if (!statsSettled) {
+        stats = await statsWithTimeout
+        statsSettled = true
       }
+      yield* flushDeferredDeltas()
+      yield event
+    } else {
+      yield event
     }
   }
 
-  yield* events
+  // Stream exhausted — flush any remaining buffered delta
+  if (deferredDeltas.length > 0 && !statsSettled) {
+    stats = await statsWithTimeout
+    statsSettled = true
+  }
+  if (deferredDeltas.length > 0) {
+    yield* flushDeferredDeltas()
+  }
 }
 
 class OpenAIShimMessages {
@@ -871,21 +909,25 @@ class OpenAIShimMessages {
             ? codexStreamToAnthropic(response, request.resolvedModel)
             : openaiStreamToAnthropic(response, request.resolvedModel)
 
-        // For OpenRouter providers, token counts are missing in streaming
-        // responses. Fetch generation stats asynchronously and inject usage
-        // into the final message_delta event.
-        const genStatsPromise = (async () => {
-          const apiKey = this.providerOverride?.apiKey ?? process.env.OPENAI_API_KEY ?? ''
-          return fetchOpenRouterGenerationStats(
-            response,
-            request.baseUrl,
-            apiKey,
+        // Only apply the OpenRouter generation-stats wrapper when the
+        // response has the x-generation-id header (OpenRouter-specific).
+        // Non-OpenRouter providers skip the wrapper entirely — no buffering,
+        // no extra latency.
+        if (response.headers.has('x-generation-id')) {
+          const genStatsPromise = (async () => {
+            const apiKey = this.providerOverride?.apiKey ?? process.env.OPENAI_API_KEY ?? ''
+            return fetchOpenRouterGenerationStats(
+              response,
+              request.baseUrl,
+              apiKey,
+            )
+          })()
+          return new OpenAIShimStream(
+            injectGenerationStats(baseStream, genStatsPromise),
           )
-        })()
+        }
 
-        return new OpenAIShimStream(
-          injectGenerationStats(baseStream, genStatsPromise),
-        )
+        return new OpenAIShimStream(baseStream)
       }
 
       if (request.transport === 'codex_responses') {

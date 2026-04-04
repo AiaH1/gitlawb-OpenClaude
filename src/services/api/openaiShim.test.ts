@@ -40,7 +40,7 @@ type OpenAIShimClient = {
   }
 }
 
-function makeSseResponse(lines: string[]): Response {
+function makeSseResponse(lines: string[], extraHeaders?: Record<string, string>): Response {
   const encoder = new TextEncoder()
   return new Response(
     new ReadableStream({
@@ -54,6 +54,7 @@ function makeSseResponse(lines: string[]): Response {
     {
       headers: {
         'Content-Type': 'text/event-stream',
+        ...extraHeaders,
       },
     },
   )
