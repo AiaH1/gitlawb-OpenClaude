@@ -419,9 +419,14 @@ interface OpenAIStreamChunk {
     prompt_tokens?: number
     completion_tokens?: number
     total_tokens?: number
+    completion_tokens_details?: {
+      reasoning_tokens?: number
+    }
     prompt_tokens_details?: {
       cached_tokens?: number
     }
+    native_tokens_prompt?: number
+    native_tokens_completion?: number
   }
 }
 
@@ -434,9 +439,18 @@ function convertChunkUsage(
 ): Partial<AnthropicUsage> | undefined {
   if (!usage) return undefined
 
+  // Prefer native token counts when available (accurate for non-OpenAI models
+  // like Gemini, Qwen, etc.). Fall back to GPT-tokenizer counts for
+  // providers that don't emit native token fields.
+  const inputTokens =
+    usage.native_tokens_prompt ?? usage.prompt_tokens ?? 0
+  const outputTokens =
+    (usage.native_tokens_completion ?? usage.completion_tokens ?? 0) +
+    (usage.completion_tokens_details?.reasoning_tokens ?? 0)
+
   return {
-    input_tokens: usage.prompt_tokens ?? 0,
-    output_tokens: usage.completion_tokens ?? 0,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
     cache_creation_input_tokens: 0,
     cache_read_input_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0,
   }
@@ -717,6 +731,168 @@ class OpenAIShimStream {
   }
 }
 
+/**
+ * OpenRouter streaming responses may include usage in the final SSE chunk,
+ * but sometimes lack it. When an `x-generation-id` header is present, we
+ * can fetch stats from the generation API as a fallback.
+ *
+ * OpenRouter header: x-generation-id (generation UUID)
+ * API endpoint: GET /api/v1/generation?id=<generation_id>
+ */
+async function fetchOpenRouterGenerationStats(
+  response: Response,
+  baseUrl: string,
+  apiKey: string,
+): Promise<Partial<AnthropicUsage> | null> {
+  const generationId = response.headers.get('x-generation-id')
+  if (!generationId) return null
+
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 5000)
+
+  try {
+    const origin = (() => {
+      try {
+        const u = new URL(baseUrl.includes('://') ? baseUrl : `https://${baseUrl}`)
+        return `${u.protocol}//${u.host}`
+      } catch {
+        // If URL is malformed (non-OpenRouter local setup etc), don't leak
+        // the API key to a random host — just bail.
+        return null
+      }
+    })()
+    if (!origin) return null
+
+    const url = `${origin}/api/v1/generation?id=${encodeURIComponent(generationId)}`
+    const res = await fetch(url, {
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      signal: controller.signal,
+    })
+    if (!res.ok) return null
+    const json = await res.json()
+    const d = json?.data
+    if (!d) return null
+
+    const promptTokens = (d.tokens_prompt ?? d.native_tokens_prompt ?? 0) as number
+    const completionTokens = (d.tokens_completion ?? d.native_tokens_completion ?? 0) as number
+    const reasoningTokens = (d.native_tokens_reasoning ?? 0) as number
+    const cachedTokens = (d.native_tokens_cached ?? 0) as number
+
+    return {
+      input_tokens: promptTokens,
+      output_tokens: completionTokens + reasoningTokens,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: cachedTokens,
+    }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+/**
+ * Wraps a streaming event generator, injecting usage into message_delta events.
+ * Only applies when `x-generation-id` is present (i.e., `statsPromise` will
+ * resolve non-null). Guarantees `message_delta` arrives before `message_stop`.
+ */
+async function* injectGenerationStats(
+  stream: AsyncGenerator<AnthropicStreamEvent>,
+  statsPromise: Promise<Partial<AnthropicUsage> | null>,
+): AsyncGenerator<AnthropicStreamEvent> {
+  let stats: Partial<AnthropicUsage> | null = null
+  let statsSettled = false
+
+  // Resolve stats in the background, capped at 5 seconds.
+  // Use .catch to ensure rejection never surfaces.
+  const statsWithTimeout = Promise.race([
+    statsPromise.catch(() => null),
+    new Promise<null>(resolve => setTimeout(() => resolve(null), 5000)),
+  ])
+
+  statsPromise.then(
+    s => {
+      stats = s
+      statsSettled = true
+    },
+    () => {
+      stats = null
+      statsSettled = true
+    },
+  )
+
+  const deferredDeltas: AnthropicStreamEvent[] = []
+  let hasBufferedDelta = false
+
+  const flushDeferredDeltas = async function* () {
+    for (let i = 0; i < deferredDeltas.length; i++) {
+      const delta = deferredDeltas[i]
+      const isLast = i === deferredDeltas.length - 1
+      if (delta.type === 'message_delta' && isLast && stats) {
+        yield {
+          ...delta,
+          usage: { ...delta.usage, ...stats },
+        }
+      } else {
+        yield delta
+      }
+    }
+    deferredDeltas.length = 0
+  }
+
+  for await (const event of stream) {
+    if (event.type === 'message_delta') {
+      // If usage already present in the event, pass through unchanged
+      if (event.usage) {
+        // Flush any buffered delta before yielding this one
+        if (hasBufferedDelta) {
+          yield* flushDeferredDeltas()
+        }
+        yield event
+        continue
+      }
+      // If stats already resolved, inject and yield immediately
+      if (stats) {
+        // Flush any buffered delta first
+        if (hasBufferedDelta) {
+          yield* flushDeferredDeltas()
+        }
+        yield {
+          ...event,
+          usage: { ...event.usage, ...stats },
+        }
+        continue
+      }
+      // Buffer the delta; subsequent events must not overtake it
+      deferredDeltas.push(event)
+      hasBufferedDelta = true
+    } else if (hasBufferedDelta) {
+      // If a delta is buffered, resolve stats now and flush before
+      // continuing — ensures message_delta arrives before message_stop
+      if (!statsSettled) {
+        stats = await statsWithTimeout
+        statsSettled = true
+      }
+      yield* flushDeferredDeltas()
+      yield event
+    } else {
+      yield event
+    }
+  }
+
+  // Stream exhausted — flush any remaining buffered delta
+  if (deferredDeltas.length > 0 && !statsSettled) {
+    stats = await statsWithTimeout
+    statsSettled = true
+  }
+  if (deferredDeltas.length > 0) {
+    yield* flushDeferredDeltas()
+  }
+}
+
 class OpenAIShimMessages {
   private defaultHeaders: Record<string, string>
   private reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh'
@@ -742,11 +918,30 @@ class OpenAIShimMessages {
       httpResponse = response
 
       if (params.stream) {
-        return new OpenAIShimStream(
+        const baseStream =
           request.transport === 'codex_responses'
             ? codexStreamToAnthropic(response, request.resolvedModel)
-            : openaiStreamToAnthropic(response, request.resolvedModel),
-        )
+            : openaiStreamToAnthropic(response, request.resolvedModel)
+
+        // Only apply the OpenRouter generation-stats wrapper when the
+        // response has the x-generation-id header (OpenRouter-specific).
+        // Non-OpenRouter providers skip the wrapper entirely — no buffering,
+        // no extra latency.
+        if (response.headers.has('x-generation-id')) {
+          const genStatsPromise = (async () => {
+            const apiKey = this.providerOverride?.apiKey ?? process.env.OPENAI_API_KEY ?? ''
+            return fetchOpenRouterGenerationStats(
+              response,
+              request.baseUrl,
+              apiKey,
+            )
+          })()
+          return new OpenAIShimStream(
+            injectGenerationStats(baseStream, genStatsPromise),
+          )
+        }
+
+        return new OpenAIShimStream(baseStream)
       }
 
       if (request.transport === 'codex_responses') {
@@ -1020,9 +1215,14 @@ class OpenAIShimMessages {
       usage?: {
         prompt_tokens?: number
         completion_tokens?: number
+        completion_tokens_details?: {
+          reasoning_tokens?: number
+        }
         prompt_tokens_details?: {
           cached_tokens?: number
         }
+        native_tokens_prompt?: number
+        native_tokens_completion?: number
       }
     },
     model: string,
@@ -1092,10 +1292,18 @@ class OpenAIShimMessages {
       stop_reason: stopReason,
       stop_sequence: null,
       usage: {
-        input_tokens: data.usage?.prompt_tokens ?? 0,
-        output_tokens: data.usage?.completion_tokens ?? 0,
+        input_tokens:
+          data.usage?.native_tokens_prompt ??
+          data.usage?.prompt_tokens ??
+          0,
+        output_tokens:
+          (data.usage?.native_tokens_completion ??
+            data.usage?.completion_tokens ??
+            0) +
+          (data.usage?.completion_tokens_details?.reasoning_tokens ?? 0),
         cache_creation_input_tokens: 0,
-        cache_read_input_tokens: data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+        cache_read_input_tokens:
+          data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
       },
     }
   }
