@@ -196,11 +196,11 @@ node dist/cli.mjs
 Helpful commands:
 
 - `bun run dev`
+- `bun run security:pr-scan -- --base origin/main`
 - `bun run smoke`
 - `bun run doctor:runtime`
 - `bun run verify:privacy`
 - focused `bun test ...` runs for the areas you touch
-
 ## Repository Structure
 
 - `src/` - core CLI/runtime
